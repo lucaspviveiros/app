@@ -1,0 +1,6 @@
+{
+  "name": "Caixinha Oeste RJ4",
+  "description": "Controle financeiro mensal da Caixinha para gerenciar doações por integrante e matrícula, ganhos extras, juros, gastos e saldo mensal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

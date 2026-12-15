@@ -1,0 +1,235 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'bigriderrock@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidMonthKey(val) {
+      return val is string && val.size() == 7 && val.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$');
+    }
+
+    // --- Validation Blueprints ---
+    function isValidCaixinha(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'initialBalance', 'startMonth', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'initialBalance', 'startMonth', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.initialBalance is number
+        && isValidMonthKey(data.startMonth)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['ownerId', 'caixinhaId', 'name', 'matricula', 'order', 'status', 'entries', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'caixinhaId', 'name', 'matricula', 'order', 'status', 'entries', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.caixinhaId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.matricula is string && data.matricula.size() <= 30
+        && data.order is number
+        && data.status in ['active', 'not_contributed', 'dismissed', 'inactive']
+        && data.entries is map && data.entries.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonthSummary(data) {
+      return data.keys().hasAll(['ownerId', 'caixinhaId', 'monthKey', 'extras', 'juros', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'caixinhaId', 'monthKey', 'extras', 'juros', 'previousBalanceOverride', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.caixinhaId)
+        && isValidMonthKey(data.monthKey)
+        && data.extras is number
+        && data.juros is number
+        && (!('previousBalanceOverride' in data) || data.previousBalanceOverride is number)
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll(['ownerId', 'caixinhaId', 'monthKey', 'description', 'amount', 'category', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'caixinhaId', 'monthKey', 'description', 'amount', 'category', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.caixinhaId)
+        && isValidMonthKey(data.monthKey)
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 140
+        && data.amount is number
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Admins (read-only self/admin) ---
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list, write: if false;
+    }
+
+    // --- Caixinhas ---
+    match /caixinhas/{caixinhaId} {
+      function ownsCaixinha() {
+        return existing().ownerId == request.auth.uid || isAdmin();
+      }
+
+      allow get: if isSignedIn() && isValidId(caixinhaId) && ownsCaixinha();
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn()
+        && isValidId(caixinhaId)
+        && isValidCaixinha(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(caixinhaId)
+        && isValidCaixinha(incoming())
+        && ownsCaixinha()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'initialBalance', 'startMonth', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(caixinhaId) && ownsCaixinha();
+
+      // --- Members Subcollection ---
+      match /members/{memberId} {
+        function parentOwnsCaixinha() {
+          return exists(/databases/$(database)/documents/caixinhas/$(caixinhaId))
+            && (get(/databases/$(database)/documents/caixinhas/$(caixinhaId)).data.ownerId == request.auth.uid || isAdmin());
+        }
+
+        allow get: if isSignedIn() && isValidId(caixinhaId) && isValidId(memberId)
+          && (existing().ownerId == request.auth.uid || isAdmin()) && parentOwnsCaixinha();
+
+        allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+        allow create: if isSignedIn()
+          && isValidId(caixinhaId) && isValidId(memberId)
+          && isValidMember(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().caixinhaId == caixinhaId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentOwnsCaixinha();
+
+        allow update: if isSignedIn()
+          && isValidId(caixinhaId) && isValidId(memberId)
+          && isValidMember(incoming())
+          && (existing().ownerId == request.auth.uid || isAdmin())
+          && parentOwnsCaixinha()
+          && incoming().ownerId == existing().ownerId
+          && incoming().caixinhaId == existing().caixinhaId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'matricula', 'order', 'status', 'entries', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(caixinhaId) && isValidId(memberId)
+          && (existing().ownerId == request.auth.uid || isAdmin()) && parentOwnsCaixinha();
+      }
+
+      // --- Month Summaries Subcollection ---
+      match /monthSummaries/{monthKey} {
+        function parentOwnsCaixinha() {
+          return exists(/databases/$(database)/documents/caixinhas/$(caixinhaId))
+            && (get(/databases/$(database)/documents/caixinhas/$(caixinhaId)).data.ownerId == request.auth.uid || isAdmin());
+        }
+
+        allow get: if isSignedIn() && isValidId(caixinhaId) && isValidMonthKey(monthKey)
+          && (existing().ownerId == request.auth.uid || isAdmin()) && parentOwnsCaixinha();
+
+        allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+        allow create: if isSignedIn()
+          && isValidId(caixinhaId) && isValidMonthKey(monthKey)
+          && isValidMonthSummary(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().caixinhaId == caixinhaId
+          && incoming().monthKey == monthKey
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentOwnsCaixinha();
+
+        allow update: if isSignedIn()
+          && isValidId(caixinhaId) && isValidMonthKey(monthKey)
+          && isValidMonthSummary(incoming())
+          && (existing().ownerId == request.auth.uid || isAdmin())
+          && parentOwnsCaixinha()
+          && incoming().ownerId == existing().ownerId
+          && incoming().caixinhaId == existing().caixinhaId
+          && incoming().monthKey == existing().monthKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['extras', 'juros', 'previousBalanceOverride', 'notes', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(caixinhaId) && isValidMonthKey(monthKey)
+          && (existing().ownerId == request.auth.uid || isAdmin()) && parentOwnsCaixinha();
+      }
+
+      // --- Expenses Subcollection ---
+      match /expenses/{expenseId} {
+        function parentOwnsCaixinha() {
+          return exists(/databases/$(database)/documents/caixinhas/$(caixinhaId))
+            && (get(/databases/$(database)/documents/caixinhas/$(caixinhaId)).data.ownerId == request.auth.uid || isAdmin());
+        }
+
+        allow get: if isSignedIn() && isValidId(caixinhaId) && isValidId(expenseId)
+          && (existing().ownerId == request.auth.uid || isAdmin()) && parentOwnsCaixinha();
+
+        allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+        allow create: if isSignedIn()
+          && isValidId(caixinhaId) && isValidId(expenseId)
+          && isValidExpense(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().caixinhaId == caixinhaId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentOwnsCaixinha();
+
+        allow update: if isSignedIn()
+          && isValidId(caixinhaId) && isValidId(expenseId)
+          && isValidExpense(incoming())
+          && (existing().ownerId == request.auth.uid || isAdmin())
+          && parentOwnsCaixinha()
+          && incoming().ownerId == existing().ownerId
+          && incoming().caixinhaId == existing().caixinhaId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['monthKey', 'description', 'amount', 'category', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(caixinhaId) && isValidId(expenseId)
+          && (existing().ownerId == request.auth.uid || isAdmin()) && parentOwnsCaixinha();
+      }
+    }
+  }
+}
